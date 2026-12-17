@@ -80,7 +80,12 @@ typedef struct _FROZEN_THREADS
     LPDWORD pItems;         // Data heap
     UINT    capacity;       // Size of allocated data heap, items
     UINT    size;           // Actual number of data items
+    HANDLE  hLock;          // Process-wide freeze lock (local change), or NULL
 } FROZEN_THREADS, *PFROZEN_THREADS;
+
+// Local change, not in upstream MinHook: how long Freeze() waits for another
+// module's freeze to finish before it goes ahead without the lock.
+#define FREEZE_LOCK_TIMEOUT 10000
 
 //-------------------------------------------------------------------------
 // Global Variables:
@@ -325,6 +330,50 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 }
 
 //-------------------------------------------------------------------------
+// Local change, not in upstream MinHook.
+// Each module that links MinHook has its own copy, and each copy suspends
+// every other thread of the process while it patches code. When two copies
+// do that at the same moment from two threads, each suspends the other and
+// neither ever resumes: the whole process hangs. Copies with this change
+// take one named mutex per process (the name holds the process id) for the
+// whole freeze, so only one of them suspends threads at a time. A thread
+// that waits for the mutex can be suspended by the holder; that is harmless,
+// because the holder never waits for anything while it has others suspended.
+HANDLE WINAPI MH_AcquireFreezeLock(DWORD timeoutMs)
+{
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+    WCHAR  name[] = L"Local\\MinHook.FreezeLock.00000000";
+    DWORD  pid    = GetCurrentProcessId();
+    HANDLE hMutex;
+    DWORD  result;
+    int    i;
+
+    for (i = 0; i < 8; ++i)
+        name[ARRAYSIZE(name) - 2 - i] = hex[(pid >> (i * 4)) & 0xF];
+
+    hMutex = CreateMutexW(NULL, FALSE, name);
+    if (hMutex == NULL)
+        return NULL;
+
+    result = WaitForSingleObject(hMutex, timeoutMs);
+    if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED)
+        return hMutex;
+
+    CloseHandle(hMutex);
+    return NULL;
+}
+
+//-------------------------------------------------------------------------
+VOID WINAPI MH_ReleaseFreezeLock(HANDLE hLock)
+{
+    if (hLock != NULL)
+    {
+        ReleaseMutex(hLock);
+        CloseHandle(hLock);
+    }
+}
+
+//-------------------------------------------------------------------------
 static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
 {
     MH_STATUS status = MH_OK;
@@ -332,9 +381,15 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
+    // On a timeout (another module stuck mid-freeze) go ahead unlocked, as
+    // upstream MinHook always does.
+    pThreads->hLock    = MH_AcquireFreezeLock(FREEZE_LOCK_TIMEOUT);
     if (!EnumerateThreads(pThreads))
     {
         status = MH_ERROR_MEMORY_ALLOC;
+        // The caller calls Unfreeze() only on success.
+        MH_ReleaseFreezeLock(pThreads->hLock);
+        pThreads->hLock = NULL;
     }
     else if (pThreads->pItems != NULL)
     {
@@ -387,6 +442,9 @@ static VOID Unfreeze(PFROZEN_THREADS pThreads)
 
         HeapFree(g_hHeap, 0, pThreads->pItems);
     }
+
+    MH_ReleaseFreezeLock(pThreads->hLock);
+    pThreads->hLock = NULL;
 }
 
 //-------------------------------------------------------------------------

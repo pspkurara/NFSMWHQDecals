@@ -180,6 +180,19 @@ extern "C" {
     // Translates the MH_STATUS to its name as a string.
     const char * WINAPI MH_StatusToString(MH_STATUS status);
 
+    // Local change, not in upstream MinHook.
+    // Takes the process-wide lock that every MinHook copy with this change
+    // holds while it has the other threads suspended. Code outside MinHook
+    // that suspends other threads can take it too, so it never suspends a
+    // thread that is suspending it at the same moment.
+    // Parameters:
+    //   timeoutMs [in] How long to wait (0 = only try, INFINITE = no limit).
+    // Returns the lock for MH_ReleaseFreezeLock, or NULL if it was not taken.
+    HANDLE WINAPI MH_AcquireFreezeLock(DWORD timeoutMs);
+
+    // Releases a lock from MH_AcquireFreezeLock. NULL is ignored.
+    VOID WINAPI MH_ReleaseFreezeLock(HANDLE hLock);
+
 #ifdef __cplusplus
 }
 #endif

@@ -439,6 +439,28 @@ IDirect3DVertexShader9* g_vs11n = nullptr;
 IDirect3DPixelShader9* g_ps11n = nullptr;
 bool g_11nFailed = false;
 
+// ---- Memory ---------------------------------------------------------------------------------------------------------------
+// The game and every plug-in share the process heap, and its blocks sit next to each other: when anything writes past its own
+// block, these tables (thousands of small nodes) were what it hit, and the next lookup crashed. They live in a heap of their own.
+HANDLE ownHeap() {
+    static const HANDLE heap = [] { HANDLE h = HeapCreate(0, 0, 0); return h ? h : GetProcessHeap(); }();
+    return heap;
+}
+template <class T> struct OwnAlloc {
+    using value_type = T;
+    OwnAlloc() = default;
+    template <class U> OwnAlloc(const OwnAlloc<U>&) {}
+    T* allocate(size_t n) {
+        void* p = n <= SIZE_MAX / sizeof(T) ? HeapAlloc(ownHeap(), 0, n * sizeof(T)) : nullptr;
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) { HeapFree(ownHeap(), 0, p); }
+    template <class U> bool operator==(const OwnAlloc<U>&) const { return true; }
+};
+template <class K, class V, class H = std::hash<K>> using OwnMap = std::unordered_map<K, V, H, std::equal_to<K>, OwnAlloc<std::pair<const K, V>>>;
+template <class K> using OwnSet = std::unordered_set<K, std::hash<K>, std::equal_to<K>, OwnAlloc<K>>;
+
 // ---- Draw identification --------------------------------------------------------------------------------------------------
 // A draw is identified by what DrawIndexedPrimitive receives: the index buffer, the first index and the triangle count.
 struct Key {
@@ -449,12 +471,12 @@ struct KeyHash {
     size_t operator()(const Key& k) const { return (size_t(k.ib) * 31 + k.start) * 31 + k.prims; }
 };
 // The tables below are filled while the game queues its draws and are cleared at every Present (one frame).
-std::unordered_map<Key, uint8_t, KeyHash> g_tags;       // decal draw -> kind
-std::unordered_map<uint32_t, uint8_t> g_ibKinds;        // whole index buffer -> kind (used when the draw's range could not be read)
-std::unordered_set<uint32_t> g_bodyIBs;                 // index buffers of body parts (the source of MatchBody values)
+OwnMap<Key, uint8_t, KeyHash> g_tags;                    // decal draw -> kind
+OwnMap<uint32_t, uint8_t> g_ibKinds;                    // whole index buffer -> kind (used when the draw's range could not be read)
+OwnSet<uint32_t> g_bodyIBs;                             // index buffers of body parts (the source of MatchBody values)
 float g_bodyHot = 0, g_bodyPower = 1;                   // highlight hotspot and power of the body paint, seen on its last opaque draw
 bool g_bodyValid = false;                               // a body draw has been seen this frame
-std::unordered_map<IDirect3DPixelShader9*, int> g_carPsKind;  // cache: 3 = the game's ps_3_0 car shader, 1 = the ps_1_1 one, 0 = other
+OwnMap<IDirect3DPixelShader9*, int> g_carPsKind;  // cache: 3 = the game's ps_3_0 car shader, 1 = the ps_1_1 one, 0 = other
 IDirect3DDevice9* g_lastDevice = nullptr;
 uint64_t g_stat[4]{};                                   // replaced draws per Kind (reported in the log)
 uint64_t g_ovTicks = 0, g_origTicks = 0, g_hookTicks = 0;     // time spent in this plug-in, see the log line every 600 frames
@@ -473,44 +495,57 @@ static bool tryCopy(uintptr_t a, void* dst, size_t n) {
 // What a car part is, from its name.
 enum : uint8_t { kFlagDecal = 1, kFlagWindow = 2, kFlagBody = 4 };
 // A "solid" is the game's model of one car part. Its header starts with the part name, such as "XXX_KIT00_BODY_A".
-// classifySolid finds the first identifier of 8 or more characters that contains '_' and sorts the part by it:
+// partName finds the first identifier of 8 or more characters that contains '_', in capitals. classifySolid sorts the part by it:
 // "DECAL" = decal (with "WINDOW" = window decal), "_BODY_" = body. Called once per solid; the result is cached.
-std::unordered_map<uint32_t, std::string> g_partNames;   // solid pointer -> part name (only for the log)
 thread_local uint32_t t_solid = 0;                        // the solid being rendered right now
-uint8_t classifySolid(uintptr_t solid) {
+bool partName(uintptr_t solid, char (&n)[0x101]) {
     char b[0x101];
-    if (!tryCopy(solid, b, 0x100)) return 0;
+    n[0] = 0;
+    if (!tryCopy(solid, b, 0x100)) return false;
     b[0x100] = 0;
     auto isId = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
     for (size_t i = 0; i < 0x100;) {
         size_t j = i;
         while (j < 0x100 && isId(b[j])) ++j;
         if (j - i >= 8) {
-            char n[0x101];
             memcpy(n, b + i, j - i);
             n[j - i] = 0;
             if (strchr(n, '_')) {
                 for (char* p = n; *p; ++p) if (*p >= 'a' && *p <= 'z') *p -= 32;
-                uint8_t f = 0;
-                if (strstr(n, "DECAL")) {
-                    f |= kFlagDecal;
-                    if (strstr(n, "WINDOW")) f |= kFlagWindow;
-                } else if (strstr(n, "_BODY_")) {
-                    f |= kFlagBody;
-                }
-                static int logged = 0; // log lines written: the first 400, or all with LogParts=1
-                std::string& known = g_partNames[static_cast<uint32_t>(solid)];   // the class cache is cleared often, so log a name only when it is new
-                const bool fresh = known != n;
-                known = n;
-                if (fresh && g_cfg.log && logged < (g_cfg.logParts ? 20000 : 400)) { ++logged; log(std::string("part ") + n + " flags=" + std::to_string(f)); }
-                return f;
+                return true;
             }
         }
         i = j + 1;
     }
-    return 0;
+    n[0] = 0;
+    return false;
 }
-std::unordered_map<uint32_t, uint8_t> g_partCache; // solid pointer -> flags (cleared often: the game reuses pointers)
+OwnMap<uint32_t, uint32_t> g_partsLogged;                 // solid pointer -> hash of the part name last logged for it
+void logPart(uint32_t solid, const char* n, uint8_t flags) {
+    static int logged = 0; // log lines written: the first 400, or many more with LogParts=1
+    if (!g_cfg.log || logged >= (g_cfg.logParts ? 20000 : 400)) return;
+    uint32_t h = 2166136261u;
+    for (const char* p = n; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+    const auto [it, added] = g_partsLogged.try_emplace(solid, h);   // the class cache is cleared often, so log a name only when it is new
+    if (!added && it->second == h) return;
+    it->second = h;
+    ++logged;
+    log(std::string("part ") + n + " flags=" + std::to_string(flags));
+}
+uint8_t classifySolid(uintptr_t solid) {
+    char n[0x101];
+    if (!partName(solid, n)) return 0;
+    uint8_t f = 0;
+    if (strstr(n, "DECAL")) {
+        f |= kFlagDecal;
+        if (strstr(n, "WINDOW")) f |= kFlagWindow;
+    } else if (strstr(n, "_BODY_")) {
+        f |= kFlagBody;
+    }
+    logPart(static_cast<uint32_t>(solid), n, f);
+    return f;
+}
+OwnMap<uint32_t, uint8_t> g_partCache; // solid pointer -> flags (cleared often: the game reuses pointers)
 thread_local uint8_t t_flags = 0;                   // flags of the part being rendered right now (set around RenderPart)
 using PartFn = void(__fastcall*)(void*, void*, void*, void*, void*, void*, uint32_t);
 using SubmitFn = void(__cdecl*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -545,7 +580,7 @@ void __fastcall partHook(void* self, void* edx, void* view, void* part, void* wo
 
 // LogParts: if the item just queued uses a texture whose name contains NUMBER, log it once per part with the part's flags.
 // This shows number decals on parts that are not classified as decals (for example on a modded car).
-std::unordered_set<uint32_t> g_numberLogged;
+OwnSet<uint32_t> g_numberLogged;
 void logNumberTexture() {
     const uint32_t count = *reinterpret_cast<uint32_t*>(kQueueCount);
     const uint32_t entries = *reinterpret_cast<uint32_t*>(kQueueEntries);
@@ -555,7 +590,9 @@ void logNumberTexture() {
     char tex[25]{};
     if (!tryCopy(it9 + 0xC, tex, 24) || !strstr(tex, "NUMBER")) return;
     if (!g_numberLogged.insert(t_solid).second) return;
-    log("NUMBER texture '" + std::string(tex) + "' queued by part " + g_partNames[t_solid] + " flags=" + std::to_string(t_flags));
+    char name[0x101];
+    partName(t_solid, name);
+    log("NUMBER texture '" + std::string(tex) + "' queued by part " + name + " flags=" + std::to_string(t_flags));
 }
 
 // Hook of the mesh submit function. After the original has queued a render item, this reads the item and records its draw
@@ -684,7 +721,7 @@ bool buildShader11(IDirect3DDevice9* d) {
 // True if the vertex shader set on the device is the game's own car vertex shader (vs_1_1, hash 0x4BB4FBDC): kVs11N repeats exactly
 // that one. The answer is cached per shader object.
 static bool isCarVs11Current(IDirect3DDevice9* d) {
-    static std::unordered_map<IDirect3DVertexShader9*, bool> cache;
+    static OwnMap<IDirect3DVertexShader9*, bool> cache;
     IDirect3DVertexShader9* vs = nullptr;
     d->GetVertexShader(&vs);
     if (!vs) return false;
@@ -774,7 +811,7 @@ IDirect3DPixelShader9* g_nrmPS11 = nullptr;
 bool g_nrmPs11Failed = false;
 // One normal target per game render target (the game draws the scene and its reflections into different ones).
 struct NrmTarget { IDirect3DTexture9* tex = nullptr; IDirect3DSurface9* surf = nullptr; UINT w = 0, h = 0; uint64_t clearedFrame = ~0ull; };
-std::map<uint64_t, NrmTarget> g_nrmTargets;   // key: address of the game's render target surface
+std::map<uint64_t, NrmTarget, std::less<uint64_t>, OwnAlloc<std::pair<const uint64_t, NrmTarget>>> g_nrmTargets;   // key: address of the game's render target surface
 uint64_t g_frameNo = 0;                       // counts Present calls; a target is cleared on its first use in a frame
 bool g_prepassPending = false;                // dipImpl sets it for an opaque car draw; dipHook then runs the pre-pass after the game's draw
 // Frees the normal targets and shader (used when the device is recreated).

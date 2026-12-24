@@ -26,3 +26,24 @@ if(HQDECALS_DIAG)
   target_link_libraries(NFSMWHQDecalsDiag minhook d3d9 d3dcompiler)
   target_compile_definitions(NFSMWHQDecalsDiag PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
+
+include(CTest)
+if(BUILD_TESTING AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+  # Link the same vendored implementation against a short wait in a
+  # disposable test process. This setting never reaches the ASI.
+  enable_language(C)
+  add_library(hq_minhook_freeze_test_lib STATIC
+    vendor/minhook/src/buffer.c
+    vendor/minhook/src/hook.c
+    vendor/minhook/src/trampoline.c
+    vendor/minhook/src/hde/hde32.c)
+  target_compile_definitions(hq_minhook_freeze_test_lib PRIVATE FREEZE_LOCK_TIMEOUT=60)
+  target_include_directories(hq_minhook_freeze_test_lib PUBLIC vendor/minhook/include)
+
+  add_executable(hq_minhook_freeze_tests tests/minhook_freeze_lock_tests.cpp)
+  target_link_libraries(hq_minhook_freeze_tests PRIVATE hq_minhook_freeze_test_lib)
+  add_test(NAME minhook_freeze_lock_contention COMMAND hq_minhook_freeze_tests contention)
+  add_test(NAME minhook_freeze_lock_unavailable COMMAND hq_minhook_freeze_tests unavailable)
+  set_tests_properties(minhook_freeze_lock_contention minhook_freeze_lock_unavailable
+    PROPERTIES TIMEOUT 15)
+endif()

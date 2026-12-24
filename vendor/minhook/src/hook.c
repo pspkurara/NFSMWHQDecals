@@ -83,9 +83,11 @@ typedef struct _FROZEN_THREADS
     HANDLE  hLock;          // Process-wide freeze lock (local change), or NULL
 } FROZEN_THREADS, *PFROZEN_THREADS;
 
-// Local change, not in upstream MinHook: how long Freeze() waits for another
-// module's freeze to finish before it goes ahead without the lock.
+// Local change, not in upstream MinHook: maximum wait before declining the
+// hook operation. A short override is used only by the test target.
+#ifndef FREEZE_LOCK_TIMEOUT
 #define FREEZE_LOCK_TIMEOUT 10000
+#endif
 
 //-------------------------------------------------------------------------
 // Global Variables:
@@ -381,9 +383,11 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
-    // On a timeout (another module stuck mid-freeze) go ahead unlocked, as
-    // upstream MinHook always does.
+    // Without ownership, even enumeration/suspension is unsafe. Preserve
+    // the current (and separately queued) hook state so a caller may retry.
     pThreads->hLock    = MH_AcquireFreezeLock(FREEZE_LOCK_TIMEOUT);
+    if (pThreads->hLock == NULL)
+        return MH_ERROR_FREEZE_LOCK;
     if (!EnumerateThreads(pThreads))
     {
         status = MH_ERROR_MEMORY_ALLOC;
@@ -989,6 +993,7 @@ const char *WINAPI MH_StatusToString(MH_STATUS status)
         MH_ST2STR(MH_ERROR_MEMORY_PROTECT)
         MH_ST2STR(MH_ERROR_MODULE_NOT_FOUND)
         MH_ST2STR(MH_ERROR_FUNCTION_NOT_FOUND)
+        MH_ST2STR(MH_ERROR_FREEZE_LOCK)
     }
 
 #undef MH_ST2STR

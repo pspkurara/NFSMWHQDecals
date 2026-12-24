@@ -1224,7 +1224,14 @@ DWORD WINAPI worker(LPVOID) {
     MH_CreateHook(reinterpret_cast<void*>(0x7387E0), reinterpret_cast<void*>(&partHook), reinterpret_cast<void**>(&g_origPart));
     MH_CreateHook(reinterpret_cast<void*>(0x6E0AB0), reinterpret_cast<void*>(&submitHook), reinterpret_cast<void**>(&g_origSubmit));
     const MH_STATUS st = MH_EnableHook(MH_ALL_HOOKS);
-    log(st == MH_OK ? "hooks installed" : "MH_EnableHook failed");
+    if (st == MH_ERROR_FREEZE_LOCK) {
+        // Nothing was enabled. Do not run the decal hooks (or retry with
+        // unsynchronised patching) after an unavailable startup lock.
+        log("MinHook freeze lock unavailable; leaving native decal drawing enabled");
+        MH_Uninitialize();
+    } else {
+        log(st == MH_OK ? "hooks installed" : "MH_EnableHook failed");
+    }
     return 0;
 }
 }  // namespace

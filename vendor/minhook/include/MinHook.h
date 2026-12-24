@@ -79,7 +79,10 @@ typedef enum MH_STATUS
     MH_ERROR_MODULE_NOT_FOUND,
 
     // The specified function is not found.
-    MH_ERROR_FUNCTION_NOT_FOUND
+    MH_ERROR_FUNCTION_NOT_FOUND,
+
+    // The process-wide thread-freeze lock was unavailable. Nothing was patched.
+    MH_ERROR_FREEZE_LOCK
 }
 MH_STATUS;
 

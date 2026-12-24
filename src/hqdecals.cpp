@@ -47,6 +47,7 @@ constexpr uintptr_t kItems = 0x93E878;            // render items, 0x44 bytes ea
 constexpr uint32_t kCarPixelShaderHash = 0x5F530544; // FNV-1a hash of the bytecode of the game's car pixel shader (ps_3_0, REDUX)
 constexpr uint32_t kCarPixelShaderHash11 = 0xA33FF169; // the same for the old ps_1_1 car shader (stock game, low shader detail)
 
+constexpr uint32_t kCarVertexShaderHash11 = 0x4BB4FBDC; // the vertex shader (vs_1_1) that goes with it
 // What kind of draw a decal is. The number is also the index into g_stat.
 enum Kind : uint8_t { kNone = 0, kNumber = 1, kDecal = 2, kWindow = 3 };
 
@@ -314,6 +315,152 @@ float4 main(PSIn i) : COLOR0 {
 IDirect3DPixelShader9* g_ps11 = nullptr;
 bool g_ps11Failed = false;
 
+// ---- The same car shader, with the body's normals ------------------------------------------------------------------------------
+// The old ps_1_1 shader cannot read a render target by screen position, and the vertex shader that goes with it (vs_1_1) does not
+// hand over the eye direction. So when the normal pre-pass has a target, a decal is drawn with a vertex shader of ours (vs_3_0)
+// that does the game's own vertex work step by step, as in the game's disassembly (hash 0x4BB4FBDC), and also sends the eye
+// direction. The pixel shader (ps_3_0) is kShader11 with one change: the normal under the pixel comes from the pre-pass target.
+// The vertex shader reads the game's constants: c0-c3 WorldViewProj, c4-c6 WorldView, c7-c9 LocalColourMatrix, c10-c12
+// LocalDirectionMatrix, c13 LocalEyePos, c14/c15 Diffuse min/range, c16/c17 Specular min/range, c18/c19 Envmap min/range,
+// c20 EnvmapPower, c21 SpecularPower.
+const char* kVs11N = R"(
+float4 R0 : register(c0);  float4 R1 : register(c1);  float4 R2 : register(c2);  float4 R3 : register(c3);
+float4 WV0 : register(c4); float4 WV1 : register(c5); float4 WV2 : register(c6);
+float4 LC0 : register(c7); float4 LC1 : register(c8); float4 LC2 : register(c9);
+float4 LD0 : register(c10); float4 LD1 : register(c11); float4 LD2 : register(c12);
+float4 eyePos : register(c13);
+float4 diffMin : register(c14); float4 diffRange : register(c15);
+float4 specMin : register(c16); float4 specRange : register(c17);
+float4 envMin : register(c18); float4 envRange : register(c19);
+float4 envPow : register(c20); float4 specPow : register(c21);
+struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float4 col : COLOR0; float2 uv : TEXCOORD0; };
+struct VSOut {
+  float4 pos : POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;
+  float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3; float4 t4 : TEXCOORD4;
+};
+VSOut main(VSIn i) {
+  VSOut o;
+  float4 p = float4(i.pos, 1.0);
+  o.pos = float4(dot(p, R0), dot(p, R1), dot(p, R2), dot(p, R3));
+  float3 e0 = eyePos.xyz - i.pos;
+  float3 E = e0 * rsqrt(dot(e0, e0));                 // unit vector to the eye, in local space
+  float3 Hh = E + LD0.xyz;
+  float NdE = max(dot(E, i.nrm), 0.01);
+  float mask = min(max(i.col.x * 2.0, 0.0), 1.0);     // vertex colour mask
+  float3 specCol = specMin.xyz + specRange.xyz * pow(NdE, specPow.x);
+  o.col1.xyz = saturate(specCol * mask);
+  float envStr = pow(NdE, envPow.x) * envRange.x + envMin.x;
+  o.col1.w = saturate(mask * envStr);
+  float w1 = saturate(dot(i.nrm, LD1.xyz) + 0.1);
+  float w0 = saturate(dot(i.nrm, LD0.xyz) + 0.1);
+  float w2 = saturate(dot(i.nrm, LD2.xyz) + 0.1);
+  float3 lit = w1 * float3(LC0.y, LC1.y, LC2.y) + w0 * float3(LC0.x, LC1.x, LC2.x) + w2 * float3(LC0.z, LC1.z, LC2.z);
+  float4 dif = NdE * diffRange + diffMin;
+  o.col0.xyz = saturate(mask * lit * dif.xyz);
+  o.col0.w = saturate(dif.w);
+  float3 Rv = (2.0 * NdE) * i.nrm - E;                // reflection of the eye direction
+  o.t0 = float4(dot(Rv, WV0.xyz), dot(Rv, WV1.xyz), dot(Rv, WV2.xyz), 1.0);
+  o.t1 = float4(i.uv, 0.0, 1.0);
+  o.t2 = float4(i.nrm, 1.0);
+  o.t3 = float4(Hh * rsqrt(dot(Hh, Hh)), 1.0);
+  o.t4 = float4(E, 1.0);
+  return o;
+}
+)";
+// Controls: c0/c1 as in kShader11. c23: x,y = 1 / render target size, z = the normal target is valid. c24-c26: WorldView rows (the
+// vertex shader's c4-c6). c28: the first light direction (the vertex shader's c10).
+const char* kShader11N = R"(
+samplerCUBE S0 : register(s0);
+sampler2D S1 : register(s1);
+sampler2D S4 : register(s4);   // the normal pre-pass target
+float4 uA : register(c0);
+float4 uB : register(c1);
+float4 uD : register(c23);
+float4 uE0 : register(c24);
+float4 uE1 : register(c25);
+float4 uE2 : register(c26);
+float4 uL : register(c28);
+struct PSIn {
+  float4 col0 : COLOR0; float4 col1 : COLOR1;
+  float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3; float4 t4 : TEXCOORD4;
+};
+float4 main(PSIn i, float2 vpos : VPOS) : COLOR0 {
+  float4 tex = tex2D(S1, i.t1.xy);
+  float3 env = texCUBE(S0, i.t0.xyz).rgb;
+  // The highlight of the old shader: d = saturate(dot(t2, t3)) with both vectors clamped to 0..1, then 2 * d^8.
+  float d = saturate(dot(saturate(i.t2.xyz), saturate(i.t3.xyz)));
+  float d2 = d * d;
+  float d4 = d2 * d2;
+  float sp = 2.0 * d4 * d4;
+  float3 albedo = tex.rgb * i.col0.rgb;
+  float3 maskS = i.col0.w * i.col1.rgb;
+  float maskE = i.col0.w * i.col1.w;
+
+  // The game's own result. Used when Strength is 0.
+  float3 outO = albedo + sp * maskS + env * maskE;
+
+  // The body's normal under this pixel. Where there is none, the decal's own normal stays and nothing changes.
+  float spP = sp;
+  float3 envDirP = i.t0.xyz;
+  float4 sn = tex2D(S4, (vpos + 0.5) * uD.xy);
+  if (uD.z > 0.5 && sn.a > 0.25) {
+    float3 bodyN = normalize(sn.rgb * 2.0 - 1.0);
+    float3 E = normalize(i.t4.xyz);
+    float3 Hb = normalize(E + uL.xyz);
+    float db = saturate(dot(saturate(bodyN), saturate(Hb)));
+    float db2 = db * db;
+    float db4 = db2 * db2;
+    spP = 2.0 * db4 * db4;
+    float3 Rb = bodyN * (2.0 * max(dot(bodyN, E), 0.01)) - E;
+    envDirP = float3(dot(Rb, uE0.xyz), dot(Rb, uE1.xyz), dot(Rb, uE2.xyz));
+  }
+  float3 envP = texCUBE(S0, envDirP).rgb;   // outside the branch: a texture lookup needs gradients
+
+  // Our result (as in kShader11, with the body's highlight and reflection direction).
+  float3 tint = lerp(float3(1, 1, 1), saturate(albedo), uA.w);
+  float3 mS = lerp(maskS, float3(1, 1, 1), uB.x);
+  float mE = lerp(maskE, 1.0, uB.x);
+  float3 litP = tint * spP * uA.y * mS;
+  if (uB.z < 0.0) litP = float3(0, 0, 0);
+  else if (uB.z > 0.0) litP = uB.z * (1.0 - exp(-litP / uB.z));
+  float3 envRaw = envP * mE * 2.0;
+  float3 base = albedo * (1.0 - uA.w);
+  float3 outP = base + litP + envRaw * tint * uA.z;
+  float share = saturate(uA.z * 2.0);
+  float3 outE = base * (1.0 - share) + litP + envRaw * tint * share;
+  outP = lerp(outP, outE, uB.y);
+
+  float3 rgb = lerp(outO, outP, uA.x);
+  rgb = lerp(rgb, float3(1, 0, 1), uB.w * 0.5);
+  return float4(rgb, tex.a * i.col0.w);
+}
+)";
+IDirect3DVertexShader9* g_vs11n = nullptr;
+IDirect3DPixelShader9* g_ps11n = nullptr;
+bool g_11nFailed = false;
+
+// ---- Memory ---------------------------------------------------------------------------------------------------------------
+// The game and every plug-in share the process heap, and its blocks sit next to each other: when anything writes past its own
+// block, these tables (thousands of small nodes) were what it hit, and the next lookup crashed. They live in a heap of their own.
+HANDLE ownHeap() {
+    static const HANDLE heap = [] { HANDLE h = HeapCreate(0, 0, 0); return h ? h : GetProcessHeap(); }();
+    return heap;
+}
+template <class T> struct OwnAlloc {
+    using value_type = T;
+    OwnAlloc() = default;
+    template <class U> OwnAlloc(const OwnAlloc<U>&) {}
+    T* allocate(size_t n) {
+        void* p = n <= SIZE_MAX / sizeof(T) ? HeapAlloc(ownHeap(), 0, n * sizeof(T)) : nullptr;
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) { HeapFree(ownHeap(), 0, p); }
+    template <class U> bool operator==(const OwnAlloc<U>&) const { return true; }
+};
+template <class K, class V, class H = std::hash<K>> using OwnMap = std::unordered_map<K, V, H, std::equal_to<K>, OwnAlloc<std::pair<const K, V>>>;
+template <class K> using OwnSet = std::unordered_set<K, std::hash<K>, std::equal_to<K>, OwnAlloc<K>>;
+
 // ---- Draw identification --------------------------------------------------------------------------------------------------
 // A draw is identified by what DrawIndexedPrimitive receives: the index buffer, the first index and the triangle count.
 struct Key {
@@ -324,12 +471,12 @@ struct KeyHash {
     size_t operator()(const Key& k) const { return (size_t(k.ib) * 31 + k.start) * 31 + k.prims; }
 };
 // The tables below are filled while the game queues its draws and are cleared at every Present (one frame).
-std::unordered_map<Key, uint8_t, KeyHash> g_tags;       // decal draw -> kind
-std::unordered_map<uint32_t, uint8_t> g_ibKinds;        // whole index buffer -> kind (used when the draw's range could not be read)
-std::unordered_set<uint32_t> g_bodyIBs;                 // index buffers of body parts (the source of MatchBody values)
+OwnMap<Key, uint8_t, KeyHash> g_tags;                    // decal draw -> kind
+OwnMap<uint32_t, uint8_t> g_ibKinds;                    // whole index buffer -> kind (used when the draw's range could not be read)
+OwnSet<uint32_t> g_bodyIBs;                             // index buffers of body parts (the source of MatchBody values)
 float g_bodyHot = 0, g_bodyPower = 1;                   // highlight hotspot and power of the body paint, seen on its last opaque draw
 bool g_bodyValid = false;                               // a body draw has been seen this frame
-std::unordered_map<IDirect3DPixelShader9*, int> g_carPsKind;  // cache: 3 = the game's ps_3_0 car shader, 1 = the ps_1_1 one, 0 = other
+OwnMap<IDirect3DPixelShader9*, int> g_carPsKind;  // cache: 3 = the game's ps_3_0 car shader, 1 = the ps_1_1 one, 0 = other
 IDirect3DDevice9* g_lastDevice = nullptr;
 uint64_t g_stat[4]{};                                   // replaced draws per Kind (reported in the log)
 uint64_t g_ovTicks = 0, g_origTicks = 0, g_hookTicks = 0;     // time spent in this plug-in, see the log line every 600 frames
@@ -348,44 +495,57 @@ static bool tryCopy(uintptr_t a, void* dst, size_t n) {
 // What a car part is, from its name.
 enum : uint8_t { kFlagDecal = 1, kFlagWindow = 2, kFlagBody = 4 };
 // A "solid" is the game's model of one car part. Its header starts with the part name, such as "XXX_KIT00_BODY_A".
-// classifySolid finds the first identifier of 8 or more characters that contains '_' and sorts the part by it:
+// partName finds the first identifier of 8 or more characters that contains '_', in capitals. classifySolid sorts the part by it:
 // "DECAL" = decal (with "WINDOW" = window decal), "_BODY_" = body. Called once per solid; the result is cached.
-std::unordered_map<uint32_t, std::string> g_partNames;   // solid pointer -> part name (only for the log)
 thread_local uint32_t t_solid = 0;                        // the solid being rendered right now
-uint8_t classifySolid(uintptr_t solid) {
+bool partName(uintptr_t solid, char (&n)[0x101]) {
     char b[0x101];
-    if (!tryCopy(solid, b, 0x100)) return 0;
+    n[0] = 0;
+    if (!tryCopy(solid, b, 0x100)) return false;
     b[0x100] = 0;
     auto isId = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
     for (size_t i = 0; i < 0x100;) {
         size_t j = i;
         while (j < 0x100 && isId(b[j])) ++j;
         if (j - i >= 8) {
-            char n[0x101];
             memcpy(n, b + i, j - i);
             n[j - i] = 0;
             if (strchr(n, '_')) {
                 for (char* p = n; *p; ++p) if (*p >= 'a' && *p <= 'z') *p -= 32;
-                uint8_t f = 0;
-                if (strstr(n, "DECAL")) {
-                    f |= kFlagDecal;
-                    if (strstr(n, "WINDOW")) f |= kFlagWindow;
-                } else if (strstr(n, "_BODY_")) {
-                    f |= kFlagBody;
-                }
-                static int logged = 0; // log lines written: the first 400, or all with LogParts=1
-                std::string& known = g_partNames[static_cast<uint32_t>(solid)];   // the class cache is cleared often, so log a name only when it is new
-                const bool fresh = known != n;
-                known = n;
-                if (fresh && g_cfg.log && logged < (g_cfg.logParts ? 20000 : 400)) { ++logged; log(std::string("part ") + n + " flags=" + std::to_string(f)); }
-                return f;
+                return true;
             }
         }
         i = j + 1;
     }
-    return 0;
+    n[0] = 0;
+    return false;
 }
-std::unordered_map<uint32_t, uint8_t> g_partCache; // solid pointer -> flags (cleared often: the game reuses pointers)
+OwnMap<uint32_t, uint32_t> g_partsLogged;                 // solid pointer -> hash of the part name last logged for it
+void logPart(uint32_t solid, const char* n, uint8_t flags) {
+    static int logged = 0; // log lines written: the first 400, or many more with LogParts=1
+    if (!g_cfg.log || logged >= (g_cfg.logParts ? 20000 : 400)) return;
+    uint32_t h = 2166136261u;
+    for (const char* p = n; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+    const auto [it, added] = g_partsLogged.try_emplace(solid, h);   // the class cache is cleared often, so log a name only when it is new
+    if (!added && it->second == h) return;
+    it->second = h;
+    ++logged;
+    log(std::string("part ") + n + " flags=" + std::to_string(flags));
+}
+uint8_t classifySolid(uintptr_t solid) {
+    char n[0x101];
+    if (!partName(solid, n)) return 0;
+    uint8_t f = 0;
+    if (strstr(n, "DECAL")) {
+        f |= kFlagDecal;
+        if (strstr(n, "WINDOW")) f |= kFlagWindow;
+    } else if (strstr(n, "_BODY_")) {
+        f |= kFlagBody;
+    }
+    logPart(static_cast<uint32_t>(solid), n, f);
+    return f;
+}
+OwnMap<uint32_t, uint8_t> g_partCache; // solid pointer -> flags (cleared often: the game reuses pointers)
 thread_local uint8_t t_flags = 0;                   // flags of the part being rendered right now (set around RenderPart)
 using PartFn = void(__fastcall*)(void*, void*, void*, void*, void*, void*, uint32_t);
 using SubmitFn = void(__cdecl*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -420,7 +580,7 @@ void __fastcall partHook(void* self, void* edx, void* view, void* part, void* wo
 
 // LogParts: if the item just queued uses a texture whose name contains NUMBER, log it once per part with the part's flags.
 // This shows number decals on parts that are not classified as decals (for example on a modded car).
-std::unordered_set<uint32_t> g_numberLogged;
+OwnSet<uint32_t> g_numberLogged;
 void logNumberTexture() {
     const uint32_t count = *reinterpret_cast<uint32_t*>(kQueueCount);
     const uint32_t entries = *reinterpret_cast<uint32_t*>(kQueueEntries);
@@ -430,7 +590,9 @@ void logNumberTexture() {
     char tex[25]{};
     if (!tryCopy(it9 + 0xC, tex, 24) || !strstr(tex, "NUMBER")) return;
     if (!g_numberLogged.insert(t_solid).second) return;
-    log("NUMBER texture '" + std::string(tex) + "' queued by part " + g_partNames[t_solid] + " flags=" + std::to_string(t_flags));
+    char name[0x101];
+    partName(t_solid, name);
+    log("NUMBER texture '" + std::string(tex) + "' queued by part " + name + " flags=" + std::to_string(t_flags));
 }
 
 // Hook of the mesh submit function. After the original has queued a render item, this reads the item and records its draw
@@ -556,6 +718,55 @@ bool buildShader11(IDirect3DDevice9* d) {
     return g_ps11 != nullptr;
 }
 
+// True if the vertex shader set on the device is the game's own car vertex shader (vs_1_1, hash 0x4BB4FBDC): kVs11N repeats exactly
+// that one. The answer is cached per shader object.
+static bool isCarVs11Current(IDirect3DDevice9* d) {
+    static OwnMap<IDirect3DVertexShader9*, bool> cache;
+    IDirect3DVertexShader9* vs = nullptr;
+    d->GetVertexShader(&vs);
+    if (!vs) return false;
+    bool ok = false;
+    const auto it = cache.find(vs);
+    if (it != cache.end()) {
+        ok = it->second;
+    } else {
+        UINT size = 0;
+        if (SUCCEEDED(vs->GetFunction(nullptr, &size)) && size && size < (1u << 20)) {
+            std::string code(size, '\0');
+            if (SUCCEEDED(vs->GetFunction(code.data(), &size))) ok = fnv(code.data(), size) == kCarVertexShaderHash11;
+        }
+        cache[vs] = ok;
+    }
+    vs->Release();
+    return ok;
+}
+// Compiles the vertex and pixel shader of the ps_1_1 car shader with body normals (kVs11N, kShader11N). One failure stops both.
+static bool build11N(IDirect3DDevice9* d) {
+    if (g_vs11n && g_ps11n) return true;
+    if (g_11nFailed) return false;
+    ID3DBlob *vc = nullptr, *pc = nullptr, *err = nullptr;
+    bool ok = SUCCEEDED(D3DCompile(kVs11N, strlen(kVs11N), "hqdecals11n_vs.hlsl", nullptr, nullptr, "main", "vs_3_0", 0, 0, &vc, &err)) && vc;
+    if (!ok) log(std::string("vertex shader for the ps_1_1 car shader failed: ") + (err ? static_cast<const char*>(err->GetBufferPointer()) : "?"));
+    if (err) { err->Release(); err = nullptr; }
+    if (ok) {
+        ok = SUCCEEDED(D3DCompile(kShader11N, strlen(kShader11N), "hqdecals11n_ps.hlsl", nullptr, nullptr, "main", "ps_3_0", 0, 0, &pc, &err)) && pc;
+        if (!ok) log(std::string("pixel shader for the ps_1_1 car shader failed: ") + (err ? static_cast<const char*>(err->GetBufferPointer()) : "?"));
+        if (err) { err->Release(); err = nullptr; }
+    }
+    if (ok) ok = SUCCEEDED(d->CreateVertexShader(static_cast<DWORD*>(vc->GetBufferPointer()), &g_vs11n)) &&
+                 SUCCEEDED(d->CreatePixelShader(static_cast<DWORD*>(pc->GetBufferPointer()), &g_ps11n));
+    if (vc) vc->Release();
+    if (pc) pc->Release();
+    if (!ok) {
+        if (g_vs11n) { g_vs11n->Release(); g_vs11n = nullptr; }
+        if (g_ps11n) { g_ps11n->Release(); g_ps11n = nullptr; }
+        g_11nFailed = true;
+        return false;
+    }
+    log("ps_1_1 car shader with body normals created");
+    return true;
+}
+
 // Draws one decal with the ps_1_1 replacement (see kShader11).
 static HRESULT drawDecal11(IDirect3DDevice9* d, IDirect3DPixelShader9* ps, const Group& g, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIdx, UINT numVerts, UINT start, UINT prims);
 // Calls the game's DrawIndexedPrimitive and adds its time to g_origTicks, so that the time spent in the game's own draw is
@@ -587,9 +798,20 @@ float4 main(PSIn i) : COLOR0 {
 )";
 IDirect3DPixelShader9* g_nrmPS = nullptr;
 bool g_nrmPsFailed = false;
+// The same for the game's own ps_1_1 car shader. Its vertex shader (vs_1_1) hands the local normal to TEXCOORD2 and the vertex
+// colours to COLOR0/COLOR1, and the masks are the same as in the ps_3_0 case: highlight = COLOR0.w * COLOR1.rgb.
+const char* kNormalShader11 = R"(
+struct PSIn { float4 col0 : COLOR0; float4 col1 : COLOR1; float4 t2 : TEXCOORD2; };
+float4 main(PSIn i) : COLOR0 {
+  const float s = min(i.col0.w * dot(i.col1.xyz, float3(1.0, 1.0, 1.0)) * (1.0 / 3.0), 2.0);
+  return float4(normalize(i.t2.xyz) * 0.5 + 0.5, 0.5 + 0.25 * s);
+}
+)";
+IDirect3DPixelShader9* g_nrmPS11 = nullptr;
+bool g_nrmPs11Failed = false;
 // One normal target per game render target (the game draws the scene and its reflections into different ones).
 struct NrmTarget { IDirect3DTexture9* tex = nullptr; IDirect3DSurface9* surf = nullptr; UINT w = 0, h = 0; uint64_t clearedFrame = ~0ull; };
-std::map<uint64_t, NrmTarget> g_nrmTargets;   // key: address of the game's render target surface
+std::map<uint64_t, NrmTarget, std::less<uint64_t>, OwnAlloc<std::pair<const uint64_t, NrmTarget>>> g_nrmTargets;   // key: address of the game's render target surface
 uint64_t g_frameNo = 0;                       // counts Present calls; a target is cleared on its first use in a frame
 bool g_prepassPending = false;                // dipImpl sets it for an opaque car draw; dipHook then runs the pre-pass after the game's draw
 // Frees the normal targets and shader (used when the device is recreated).
@@ -597,39 +819,50 @@ void releaseNrm() {
     for (auto& kv : g_nrmTargets) { if (kv.second.surf) kv.second.surf->Release(); if (kv.second.tex) kv.second.tex->Release(); }
     g_nrmTargets.clear();
     if (g_nrmPS) { g_nrmPS->Release(); g_nrmPS = nullptr; }
+    if (g_nrmPS11) { g_nrmPS11->Release(); g_nrmPS11 = nullptr; }
     g_nrmPsFailed = false;
+    g_nrmPs11Failed = false;
 }
-// Compiles the pre-pass shader on first use. If that fails, it is not tried again.
-static bool buildNrmShader(IDirect3DDevice9* d) {
-    if (g_nrmPS) return true;
-    if (g_nrmPsFailed) return false;
+// Compiles the pre-pass shader on first use (the ps_3_0 one, or with `v11` the one for the game's own ps_1_1 car shader).
+// If that fails, it is not tried again.
+static bool buildNrmShader(IDirect3DDevice9* d, bool v11) {
+    IDirect3DPixelShader9*& ps = v11 ? g_nrmPS11 : g_nrmPS;
+    bool& failed = v11 ? g_nrmPs11Failed : g_nrmPsFailed;
+    if (ps) return true;
+    if (failed) return false;
     ID3DBlob *code = nullptr, *err = nullptr;
-    if (FAILED(D3DCompile(kNormalShader, strlen(kNormalShader), "nrm.hlsl", nullptr, nullptr, "main", "ps_3_0", 0, 0, &code, &err)) || !code) {
+    const char* src = v11 ? kNormalShader11 : kNormalShader;
+    if (FAILED(D3DCompile(src, strlen(src), "nrm.hlsl", nullptr, nullptr, "main", v11 ? "ps_2_0" : "ps_3_0", 0, 0, &code, &err)) || !code) {
         log(std::string("normal shader compile failed: ") + (err ? static_cast<const char*>(err->GetBufferPointer()) : "?"));
         if (err) err->Release();
-        g_nrmPsFailed = true;
+        failed = true;
         return false;
     }
-    if (FAILED(d->CreatePixelShader(static_cast<DWORD*>(code->GetBufferPointer()), &g_nrmPS))) g_nrmPsFailed = true;
+    if (FAILED(d->CreatePixelShader(static_cast<DWORD*>(code->GetBufferPointer()), &ps))) failed = true;
     code->Release();
     if (err) err->Release();
-    if (g_nrmPS) log("normal pre-pass shader created");
-    return g_nrmPS != nullptr;
+    if (ps) log(v11 ? "normal pre-pass shader (ps_1_1 car shader) created" : "normal pre-pass shader created");
+    return ps != nullptr;
 }
-// True if the current draw uses the car pixel shader without alpha blending, which is how the body is drawn.
+// True if the current draw uses a known car pixel shader (ps_3_0 or the game's ps_1_1) without alpha blending, which is how the body is drawn.
 static bool isCarOpaque(IDirect3DDevice9* d) {
     IDirect3DPixelShader9* ps = nullptr;
     d->GetPixelShader(&ps);
     DWORD blend = 0;
     d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
-    const bool car = ps && !blend && isCarPs(ps);
+    const bool car = ps && !blend && carPsKind(ps) != 0;
     if (ps) ps->Release();
     return car;
 }
 // Draws the current draw once more into the normal target that matches the current render target's size. All the render state
 // it changes is put back afterwards.
 static void normalPrepass(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIdx, UINT numVerts, UINT start, UINT prims) {
-    if (!buildNrmShader(d)) return;
+    IDirect3DPixelShader9* gamePs = nullptr;   // which car shader this draw uses decides which pre-pass shader reads its vertex output
+    d->GetPixelShader(&gamePs);
+    const bool v11 = gamePs && carPsKind(gamePs) == 1;
+    if (gamePs) gamePs->Release();
+    if (v11 && !isCarVs11Current(d)) return;   // the pre-pass shader reads the game's own car vertex shader's output
+    if (!buildNrmShader(d, v11)) return;
     IDirect3DSurface9* oldRT = nullptr;
     if (FAILED(d->GetRenderTarget(0, &oldRT)) || !oldRT) return;
     D3DSURFACE_DESC rd{};
@@ -686,7 +919,7 @@ static void normalPrepass(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT baseVe
     d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
     d->SetViewport(&vp);
-    d->SetPixelShader(g_nrmPS);
+    d->SetPixelShader(v11 ? g_nrmPS11 : g_nrmPS);
     g_origDip(d, type, baseVertex, minIdx, numVerts, start, prims);
     d->SetPixelShader(oldPs);
     for (int i = 0; i < 8; ++i) d->SetRenderState(rs[i], saved[i]);
@@ -739,10 +972,51 @@ static HRESULT drawDecal11(IDirect3DDevice9* d, IDirect3DPixelShader9* ps, const
     float old[8]{};
     d->GetPixelShaderConstantF(0, old, 2);
     d->SetPixelShaderConstantF(0, uni, 2);
-    d->SetPixelShader(g_ps11);
+    // With a normal target for this render target: our own vertex shader and the ps_3_0 version that reads the body's normal.
+    NrmTarget* nrm = g_cfg.surfaceNormals ? currentNrm(d) : nullptr;
+    float rows[12]{}, light[4]{};
+    if (nrm && (!isCarVs11Current(d) || !build11N(d) || FAILED(d->GetVertexShaderConstantF(4, rows, 3)) || FAILED(d->GetVertexShaderConstantF(10, light, 1)))) nrm = nullptr;
+    if (!nrm) {
+        d->SetPixelShader(g_ps11);
+        const HRESULT hr = callOrig(d, type, baseVertex, minIdx, numVerts, start, prims);
+        d->SetPixelShader(ps);
+        d->SetPixelShaderConstantF(0, old, 2);
+        return hr;
+    }
+    IDirect3DVertexShader9* oldVs = nullptr;
+    d->GetVertexShader(&oldVs);
+    float oldD[4]{}, oldE[12]{}, oldL[4]{};
+    d->GetPixelShaderConstantF(23, oldD, 1);
+    d->GetPixelShaderConstantF(24, oldE, 3);
+    d->GetPixelShaderConstantF(28, oldL, 1);
+    const float uD[4] = {1.0f / nrm->w, 1.0f / nrm->h, 1.0f, 0.0f};
+    d->SetPixelShaderConstantF(23, uD, 1);
+    d->SetPixelShaderConstantF(24, rows, 3);
+    d->SetPixelShaderConstantF(28, light, 1);
+    IDirect3DBaseTexture9* prevTex = nullptr;
+    DWORD prevSamp[5]{};
+    const D3DSAMPLERSTATETYPE ss[5] = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV};
+    d->GetTexture(4, &prevTex);
+    for (int k = 0; k < 5; ++k) d->GetSamplerState(4, ss[k], &prevSamp[k]);
+    d->SetTexture(4, nrm->tex);
+    d->SetSamplerState(4, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(4, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(4, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(4, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(4, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetVertexShader(g_vs11n);
+    d->SetPixelShader(g_ps11n);
     const HRESULT hr = callOrig(d, type, baseVertex, minIdx, numVerts, start, prims);
+    d->SetVertexShader(oldVs);
     d->SetPixelShader(ps);
     d->SetPixelShaderConstantF(0, old, 2);
+    d->SetPixelShaderConstantF(23, oldD, 1);
+    d->SetPixelShaderConstantF(24, oldE, 3);
+    d->SetPixelShaderConstantF(28, oldL, 1);
+    d->SetTexture(4, prevTex);
+    for (int k = 0; k < 5; ++k) d->SetSamplerState(4, ss[k], prevSamp[k]);
+    if (prevTex) prevTex->Release();
+    if (oldVs) oldVs->Release();
     return hr;
 }
 // The decision for one draw: decal (replace the shader), body (note its highlight values), or anything else (pass through).
@@ -896,6 +1170,9 @@ HRESULT __stdcall presentHook(IDirect3DDevice9* d, const RECT* a, const RECT* b,
         releaseNrm();
         if (g_ps) { g_ps->Release(); g_ps = nullptr; }
         if (g_ps11) { g_ps11->Release(); g_ps11 = nullptr; }
+        if (g_vs11n) { g_vs11n->Release(); g_vs11n = nullptr; }
+        if (g_ps11n) { g_ps11n->Release(); g_ps11n = nullptr; }
+        g_11nFailed = false;
         g_ps11Failed = false;
         g_psFailed = false;
     }
